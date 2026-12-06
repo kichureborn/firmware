@@ -1,30 +1,17 @@
-#include "CYD28_TouchscreenR.h"
 #include "core/powerSave.h"
 #include "core/utils.h"
 #include "hal/bright/bright.h"
 #include "hal/device.h"
-#include "hal/inputs/touch.h"
 #include <interface.h>
 
-#define BTN_ACT LOW
-#define BTN_PIN 0
+// Single-wire Touch Control Pins (touchRead values < 25 = touched)
+#define TOUCH_NEXT_PIN 13  // T4 (GPIO 13) - താഴേക്ക് / അടുത്തത് (Next)
+#define TOUCH_PREV_PIN 14  // T6 (GPIO 14) - മുകളിലേക്ക് / പിന്നിലേക്ക് (Prev)
+#define TOUCH_SEL_PIN  27  // T7 (GPIO 27) - സെലക്ട് (OK / Select)
+#define TOUCH_ESC_PIN  33  // T8 (GPIO 33) - ബാക്ക് (Back / Esc)
+#define BOOT_BTN_PIN   0   // ESP32-ലെ ഇൻബിൽറ്റ് BOOT ബട്ടൺ (Select ആയി പ്രവർത്തിക്കും)
 
-extern CYD28_TouchR touch; // defined by hal/inputs/touch.cpp
-
-static DeviceTouch touchCfg() {
-    DeviceTouch cfg;
-    // The XPT2046 reports landscape (rotation 1) coordinates
-    // rotation:        0      1      2      3
-    const bool swapXY[4] = {true, false, true, false};
-    const bool mirrorX[4] = {true, false, false, true};
-    const bool mirrorY[4] = {false, false, true, true};
-    for (int i = 0; i < 4; i++) {
-        cfg.SwapXY[i] = swapXY[i];
-        cfg.MirrorX[i] = mirrorX[i];
-        cfg.MirrorY[i] = mirrorY[i];
-    }
-    return cfg;
-}
+#define TOUCH_THRESHOLD 25
 
 /***************************************************************************************
 ** Function name: _setup_gpio()
@@ -32,33 +19,31 @@ static DeviceTouch touchCfg() {
 ** Description:   initial setup for the device
 ***************************************************************************************/
 void _setup_gpio() {
+    pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
+
     bruceConfigPins.rotation = 1;
     bruceConfigPins.irTx = 2;
-    bruceConfigPins.i2c_bus = {(gpio_num_t)21, (gpio_num_t)22}; // sda, scl (Grove)
+    bruceConfigPins.i2c_bus = {(gpio_num_t)21, (gpio_num_t)22};
     bruceConfigPins.rfTx = 21;
     bruceConfigPins.rfRx = 22;
-    bruceConfigPins.uart_bus = {(gpio_num_t)3, (gpio_num_t)1};   // rx, tx
-    bruceConfigPins.gps_bus = {(gpio_num_t)3, (gpio_num_t)1};    // rx, tx
-    bruceConfigPins.badusb_bus = {(gpio_num_t)3, (gpio_num_t)1}; // rx, tx
-    // Board's default/generic SPI bus (used by drivers without their own bus, e.g. RC522-SPI)
+    bruceConfigPins.uart_bus = {(gpio_num_t)3, (gpio_num_t)1};
+    bruceConfigPins.gps_bus = {(gpio_num_t)3, (gpio_num_t)1};
+    bruceConfigPins.badusb_bus = {(gpio_num_t)3, (gpio_num_t)1};
+
+    // Shared VSPI Bus (SCK=18, MISO=19, MOSI=23)
     bruceConfigPins.outer_bus = {(gpio_num_t)18, (gpio_num_t)19, (gpio_num_t)23, (gpio_num_t)15};
-    // No dedicated PN532 pins on this board; PN532_bus shares the same slot as outer_bus
     bruceConfigPins.PN532_bus = {(gpio_num_t)18, (gpio_num_t)19, (gpio_num_t)23, (gpio_num_t)15};
     bruceConfigPins.CC1101_bus = {
         (gpio_num_t)18, (gpio_num_t)19, (gpio_num_t)23, (gpio_num_t)15, (gpio_num_t)2
-    }; // sck,miso,mosi,cs,gdo0
+    };
     bruceConfigPins.NRF24_bus = {
         (gpio_num_t)18, (gpio_num_t)19, (gpio_num_t)23, (gpio_num_t)15, (gpio_num_t)4
-    }; // sck,miso,mosi,cs(ss),ce
+    }; // sck, miso, mosi, cs(ss)=15, ce=4
     bruceConfigPins.SDCARD_bus = {
         (gpio_num_t)18, (gpio_num_t)19, (gpio_num_t)23, (gpio_num_t)12
-    }; // sck,miso,mosi,cs (shares VSPI bus with TFT/touch)
+    }; // sck, miso, mosi, cs=12
 
-    // Keep XPT2046 CS high until needed
-    pinMode(XPT2046_SPI_CONFIG_CS_GPIO_NUM, OUTPUT);
-    digitalWrite(XPT2046_SPI_CONFIG_CS_GPIO_NUM, HIGH);
-
-    bruceConfig.colorInverted = 1;
+    bruceConfig.colorInverted = 0; // ST7735-ന് സാധാരണ കളർ ഇൻവേർഷൻ ആവശ്യമില്ല
 }
 
 /***************************************************************************************
@@ -67,14 +52,6 @@ void _setup_gpio() {
 ** Description:   second stage gpio setup — runs AFTER tft.init()
 ***************************************************************************************/
 void _post_setup_gpio() {
-    // Initialize XPT2046 touch using hardware SPI (shares bus with display)
-    // Initialize XPT2046 touch using hardware SPI (shares bus with display)
-    if (!hal_touch_init(touchCfg(), 0, TFT_MOSI == CYD28_TouchR_MOSI)) {
-        Serial.println("[TOUCH] XPT2046 not started");
-    } else {
-        Serial.println("[TOUCH] XPT2046 started OK");
-    }
-
     // Backlight on
     hal_bright_attach(TFT_BL);
     hal_bright_set(TFT_BL, 100);
@@ -89,44 +66,56 @@ void _setBrightness(uint8_t brightval) { hal_bright_set(TFT_BL, brightval); }
 
 /*********************************************************************
 ** Function: InputHandler
-** Handles the variables PrevPress, NextPress, SelPress, AnyKeyPress and EscPress
+** Handles PrevPress, NextPress, SelPress, AnyKeyPress and EscPress
 **********************************************************************/
 void InputHandler(void) {
-    static long d_tmp = 0;
-    if (millis() - d_tmp > 200 || LongPress) {
-        BruceTouchPoint t;
-        if (hal_touch_read(touchCfg(), t)) {
-            d_tmp = millis();
-            hal_touch_apply(t);
-        }
-    }
-
+    static unsigned long lastTouchTime = 0;
     checkPowerSaveTime();
-    if (digitalRead(BTN_PIN) == BTN_ACT) {
+
+    if (millis() - lastTouchTime < 220) return;
+
+    // 1. Inbuilt BOOT Button (GPIO 0) as Select
+    if (digitalRead(BOOT_BTN_PIN) == LOW) {
+        lastTouchTime = millis();
         if (!wakeUpScreen()) AnyKeyPress = true;
         SelPress = true;
-        long tmp = millis();
-        while ((millis() - tmp) < 200 && digitalRead(BTN_PIN) == BTN_ACT);
+        return;
+    }
+
+    // 2. Single-wire Touch Pins
+    if (touchRead(TOUCH_NEXT_PIN) < TOUCH_THRESHOLD) {
+        lastTouchTime = millis();
+        if (!wakeUpScreen()) AnyKeyPress = true;
+        NextPress = true;
+    } else if (touchRead(TOUCH_PREV_PIN) < TOUCH_THRESHOLD) {
+        lastTouchTime = millis();
+        if (!wakeUpScreen()) AnyKeyPress = true;
+        PrevPress = true;
+    } else if (touchRead(TOUCH_SEL_PIN) < TOUCH_THRESHOLD) {
+        lastTouchTime = millis();
+        if (!wakeUpScreen()) AnyKeyPress = true;
+        SelPress = true;
+    } else if (touchRead(TOUCH_ESC_PIN) < TOUCH_THRESHOLD) {
+        lastTouchTime = millis();
+        if (!wakeUpScreen()) AnyKeyPress = true;
+        EscPress = true;
     }
 }
 
 /*********************************************************************
 ** Function: powerOff
 ** location: mykeyboard.cpp
-** Turns off the device (or try to)
 **********************************************************************/
 void powerOff() { esp_deep_sleep_start(); }
 
 /*********************************************************************
 ** Function: goToDeepSleep
 ** location: mykeyboard.cpp
-** Puts the device into DeepSleep
 **********************************************************************/
 void goToDeepSleep() { esp_deep_sleep_start(); }
 
 /*********************************************************************
 ** Function: checkReboot
 ** location: mykeyboard.cpp
-** Btn logic to turn off the device
 **********************************************************************/
 void checkReboot() {}
